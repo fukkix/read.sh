@@ -5,8 +5,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   // Elements
   const els = {
     splash: document.getElementById('splash'),
-    btnContinue: document.getElementById('btn-continue'),
-    continueTitle: document.getElementById('continue-title'),
     editorContent: document.getElementById('editor-content'),
     gutter: document.getElementById('gutter'),
     scrollArea: document.getElementById('editor-scroll'),
@@ -18,10 +16,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     loaderText: document.getElementById('loader-text'),
     btnRandom: document.getElementById('btn-random'),
     btnSearch: document.getElementById('btn-search'),
-    btnUpload: document.getElementById('btn-upload'),
-    btnUploadFolder: document.getElementById('btn-upload-folder'),
-    fileInput: document.getElementById('file-input'),
-    folderInput: document.getElementById('folder-input'),
     modalSearch: document.getElementById('modal-search'),
     searchInput: document.getElementById('search-input'),
     searchResults: document.getElementById('search-results'),
@@ -33,6 +27,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     settingToken: document.getElementById('setting-token'),
     settingGist: document.getElementById('setting-gist'),
     btnSaveSettings: document.getElementById('btn-save-settings'),
+    btnClearToken: document.getElementById('btn-clear-token'),
     btnOpenTopics: document.getElementById('btn-open-topics'),
     modalTopics: document.getElementById('modal-topics'),
     topicGrid: document.getElementById('topic-grid'),
@@ -41,8 +36,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     btnNext: document.getElementById('btn-next'),
     btnHome: document.getElementById('btn-home'),
     btnToc: document.getElementById('btn-toc'),
-    btnEpubPrev: document.getElementById('btn-epub-prev'),
-    btnEpubNext: document.getElementById('btn-epub-next'),
     btnCopy: document.getElementById('btn-copy'),
     modalToc: document.getElementById('modal-toc'),
     tocList: document.getElementById('toc-list'),
@@ -53,17 +46,18 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   let state = {
     lang: 'zh', // default language
-    mode: 'none', // 'wiki' or 'epub'
+    mode: 'none', // 'none' | 'wiki'
     title: '',
     lines: [], // raw text lines
     renderedHTML: '', // syntax highlighted html
     progress: 0,
     annotations: {},
     currentLineNum: null,
-    epub: { book: null, currentIdx: 0 },
     selectedTopics: [], // empty = ANY
     unlocked1999: false,
-    wiki1999List: []
+    wiki1999List: [],
+    doc: null, // { text, sourceInfo, categories, thumbnail } for re-renders
+    loading: false // guards overlapping random-article requests
   };
 
   // ── Initialization ────────────────────────────────────────
@@ -72,6 +66,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   if (savedLang) state.lang = savedLang;
   function updateLangToggle() {
     els.langToggle.textContent = state.lang === 'zh' ? 'EN' : 'CN';
+    document.documentElement.lang = state.lang === 'zh' ? 'zh-CN' : 'en';
   }
 
   updateLangToggle();
@@ -97,35 +92,12 @@ document.addEventListener('DOMContentLoaded', async () => {
   updateShortcutLegend();
   if (typeof PixelLoader !== 'undefined') PixelLoader.init('pixel-loader-canvas');
 
-  const ghToken = await DB.getSetting('ghToken');
+  // The token stays in IndexedDB but is never re-rendered into the input, so it
+  // cannot be shoulder-surfed or captured by a password manager on page load.
+  let savedGhToken = (await DB.getSetting('ghToken')) || '';
   const ghGist = await DB.getSetting('ghGist');
-  if (ghToken) els.settingToken.value = ghToken;
+  if (savedGhToken) els.settingToken.placeholder = '> GitHub PAT saved (type to replace)...';
   if (ghGist) els.settingGist.value = ghGist;
-
-  // Load last book
-  const lastBook = await DB.getSetting('last_book');
-  if (lastBook) {
-    els.continueTitle.textContent = lastBook.title;
-    els.btnContinue.classList.remove('d-none');
-    els.btnContinue.addEventListener('click', async () => {
-      try {
-        setLoader(true, `> resuming ${lastBook.title}...`);
-        state.epub.book = lastBook;
-        state.mode = 'epub';
-        els.splash.classList.add('hidden');
-        let savedIdx = await DB.getSetting(`epub_idx_${lastBook.title}`) || 0;
-        if (savedIdx >= lastBook.chapters.length) savedIdx = 0;
-        await loadEpubChapter(savedIdx);
-      } catch (e) {
-        console.error(e);
-        showToast('Failed to resume: ' + (e.message || e));
-        state.mode = 'none';
-        updateHeaderControls();
-      } finally {
-        setLoader(false);
-      }
-    });
-  }
 
   // Register Service Worker
   if ('serviceWorker' in navigator) {
@@ -141,6 +113,15 @@ document.addEventListener('DOMContentLoaded', async () => {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
+  }
+
+  // Header fields must stay on one line and must not close the JSDoc block.
+  function oneLine(t) {
+    return String(t == null ? '' : t)
+      .replace(/[\r\n]+/g, ' ')
+      .replace(/\*\//g, '* /')
+      .replace(/\s+/g, ' ')
+      .trim();
   }
 
   let loaderInterval = null;
@@ -197,8 +178,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     els.btnHome.classList.add('d-none');
     els.btnNext.classList.add('d-none');
     els.btnToc.classList.add('d-none');
-    els.btnEpubPrev.classList.add('d-none');
-    els.btnEpubNext.classList.add('d-none');
     els.btnCopy.classList.add('d-none');
 
     const footerEl = document.querySelector('footer');
@@ -214,16 +193,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (state.mode === 'wiki') {
       els.btnNext.classList.remove('d-none');
       els.btnToc.classList.remove('d-none');
-    } else if (state.mode === 'epub' && state.epub.book) {
-      els.btnToc.classList.remove('d-none');
-      els.btnEpubPrev.classList.remove('d-none');
-      els.btnEpubNext.classList.remove('d-none');
-      
-      els.btnEpubPrev.style.opacity = state.epub.currentIdx > 0 ? '1' : '0.3';
-      els.btnEpubPrev.style.pointerEvents = state.epub.currentIdx > 0 ? 'auto' : 'none';
-      
-      els.btnEpubNext.style.opacity = state.epub.currentIdx < state.epub.book.chapters.length - 1 ? '1' : '0.3';
-      els.btnEpubNext.style.pointerEvents = state.epub.currentIdx < state.epub.book.chapters.length - 1 ? 'auto' : 'none';
     }
   }
 
@@ -248,7 +217,10 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   async function renderContent(title, textContent, sourceInfo, categories = [], thumbnail = null) {
     state.title = title;
-    els.tabName.textContent = title + (state.mode === 'wiki' ? '.md' : '.txt');
+    // Keep the inputs of the current document so an annotation edit can re-render
+    // without slicing the generated header (which used to shift every line number).
+    state.doc = { text: textContent, sourceInfo, categories, thumbnail };
+    els.tabName.textContent = title + '.md';
     
     state.annotations = await DB.getAnnotations(title);
     
@@ -265,9 +237,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
     const header = [
       `/**`,
-      ` * @entry   ${title}`,
-      ` * @source  ${sourceInfo}`,
-      ` * @tags    ${categories.length > 0 ? categories.join(', ') : 'none'}`,
+      ` * @entry   ${oneLine(title)}`,
+      ` * @source  ${oneLine(sourceInfo)}`,
+      ` * @tags    ${categories.length > 0 ? oneLine(categories.join(', ')) : 'none'}`,
       ` * @length  ~${words} ${state.lang === 'zh' ? 'chars' : 'words'}`
     ];
     
@@ -362,29 +334,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const mobPB = document.getElementById('mob-progress-bar');
       if (mobPT) mobPT.textContent = `${p}%`;
       if (mobPB) mobPB.textContent = bar;
-
-      if (state.mode === 'epub' && state.epub.book) {
-        scheduleScrollSave();
-      }
     }
-  }
-
-  let scrollSaveTimer = null;
-  let pendingScroll = null;
-  function scheduleScrollSave() {
-    if (state.mode !== 'epub' || !state.epub.book) return;
-    pendingScroll = {
-      title: state.epub.book.title,
-      idx: state.epub.currentIdx,
-      pos: els.scrollArea.scrollTop
-    };
-    clearTimeout(scrollSaveTimer);
-    scrollSaveTimer = setTimeout(() => {
-      if (!pendingScroll) return;
-      const { title, idx, pos } = pendingScroll;
-      pendingScroll = null;
-      DB.setSetting(`epub_scroll_${title}_${idx}`, pos);
-    }, 400);
   }
 
   els.scrollArea.addEventListener('scroll', () => requestAnimationFrame(updateProgress));
@@ -467,8 +417,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   function resolve1999WikiImagePath(filePath, relativePath) {
     if (!relativePath) return '';
-    if (relativePath.startsWith('http://') || relativePath.startsWith('https://')) {
+    // Only https images: plain http would be blocked as mixed content and leaks
+    // the reader to an arbitrary host. Relative paths stay on the wiki repo.
+    if (relativePath.startsWith('https://')) {
       return relativePath;
+    }
+    if (relativePath.startsWith('http://')) {
+      return '';
     }
     
     const fileParts = filePath.split('/');
@@ -631,6 +586,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   async function loadRandomWiki() {
+    if (state.loading) return;
+    state.loading = true;
+    const prevMode = state.mode;
     try {
       // Pick a random domain from selected topics, or 'any' if none selected
       let domain = 'any';
@@ -664,154 +622,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch (e) {
       console.error(e);
       showToast('Failed to load Wikipedia entry. Offline?');
-      state.mode = 'none';
+      state.mode = prevMode;
       updateHeaderControls();
     } finally {
+      state.loading = false;
       setLoader(false);
-    }
-  }
-
-  async function loadEpubChapter(idx, resetScroll = false) {
-    if (!state.epub.book || idx < 0 || idx >= state.epub.book.chapters.length) return;
-    
-    setLoader(true, `> loading chapter ${idx + 1}...`);
-    state.epub.currentIdx = idx;
-    await DB.setSetting(`epub_idx_${state.epub.book.title}`, idx);
-    
-    const chapter = state.epub.book.chapters[idx];
-    const textContent = `// ── ${chapter.title || 'Chapter ' + (idx + 1)} ──\n\n${chapter.content}`;
-    
-    const chapterTitle = `${state.epub.book.title}__ch${idx}`;
-    await renderContent(chapterTitle, textContent, `Local EPUB (Ch ${idx+1}/${state.epub.book.chapters.length})`);
-    
-    els.tabName.textContent = state.epub.book.title + `.epub [${idx+1}/${state.epub.book.chapters.length}]`;
-    updateHeaderControls();
-    
-    if (resetScroll) {
-      els.scrollArea.scrollTop = 0;
-      await DB.setSetting(`epub_scroll_${state.epub.book.title}_${idx}`, 0);
-    } else {
-      const savedScroll = await DB.getSetting(`epub_scroll_${state.epub.book.title}_${idx}`) || 0;
-      els.scrollArea.scrollTop = savedScroll;
-    }
-    setLoader(false);
-  }
-
-  async function handleEpubUpload(file) {
-    if (!file) return;
-    try {
-      setLoader(true, `> parsing EPUB: ${file.name}...`);
-      state.mode = 'epub';
-      
-      const book = await EpubParser.parse(file);
-      state.epub.book = book;
-      await DB.setSetting('last_book', book);
-      
-      DB.saveBook({ title: book.title, author: book.author, data: file });
-      
-      let savedIdx = await DB.getSetting(`epub_idx_${book.title}`) || 0;
-      if (savedIdx >= book.chapters.length) savedIdx = 0;
-      
-      await loadEpubChapter(savedIdx);
-      
-    } catch (e) {
-      console.error(e);
-      showToast('Failed to parse EPUB: ' + e.message);
-      state.mode = 'none';
-      updateHeaderControls();
-    } finally {
-      setLoader(false);
-    }
-  }
-
-  async function handleMarkdownFile(file) {
-    try {
-      setLoader(true, `> parsing Markdown: ${file.name}...`);
-      state.mode = 'epub'; // reuse epub chapter system
-      
-      const text = await MarkdownParser.readFileText(file);
-      const parsed = MarkdownParser.parseFile(text, file.name);
-      
-      state.epub.book = {
-        title: parsed.title,
-        author: '',
-        chapters: [{ title: parsed.title, content: parsed.content }]
-      };
-      
-      await DB.setSetting('last_book', state.epub.book);
-      
-      await loadEpubChapter(0);
-    } catch (e) {
-      console.error(e);
-      showToast('Failed to parse Markdown: ' + e.message);
-      state.mode = 'none';
-      updateHeaderControls();
-    } finally {
-      setLoader(false);
-    }
-  }
-
-  async function handleFolderUpload(files) {
-    if (!files || files.length === 0) return;
-    try {
-      // Filter to .md files only
-      const mdFiles = Array.from(files).filter(f =>
-        f.name.endsWith('.md') && !f.name.startsWith('.')
-      );
-      
-      if (mdFiles.length === 0) {
-        showToast('No Markdown files found in folder.');
-        return;
-      }
-      
-      setLoader(true, `> scanning vault: ${mdFiles.length} notes found...`);
-      state.mode = 'epub';
-      
-      const bookData = MarkdownParser.parseFiles(mdFiles);
-      if (!bookData) {
-        showToast('No readable .md files found.');
-        state.mode = 'none';
-        updateHeaderControls();
-        setLoader(false);
-        return;
-      }
-      
-      // Read all file contents
-      for (let i = 0; i < bookData.chapters.length; i++) {
-        setLoader(true, `> reading ${i + 1}/${bookData.chapters.length}: ${bookData.chapters[i].title}...`);
-        const text = await MarkdownParser.readFileText(bookData.chapters[i].file);
-        const cleaned = MarkdownParser.cleanMarkdown(text);
-        bookData.chapters[i].content = cleaned;
-        delete bookData.chapters[i].file; // free reference
-      }
-      
-      state.epub.book = bookData;
-      await DB.setSetting('last_book', bookData);
-      
-      let savedIdx = await DB.getSetting(`epub_idx_${bookData.title}`) || 0;
-      if (savedIdx >= bookData.chapters.length) savedIdx = 0;
-      
-      await loadEpubChapter(savedIdx);
-    } catch (e) {
-      console.error(e);
-      showToast('Failed to load vault: ' + e.message);
-      state.mode = 'none';
-      updateHeaderControls();
-    } finally {
-      setLoader(false);
-    }
-  }
-
-  function handleFileUpload(file) {
-    if (!file) return;
-    const dotIdx = file.name.lastIndexOf('.');
-    const ext = dotIdx > 0 ? file.name.slice(dotIdx + 1).toLowerCase() : '';
-    if (ext === 'epub') {
-      handleEpubUpload(file);
-    } else if (ext === 'md' || ext === 'markdown' || ext === 'txt') {
-      handleMarkdownFile(file);
-    } else {
-      showToast('Unsupported format. Use .epub or .md files.');
     }
   }
 
@@ -841,25 +656,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     els.tabName.textContent = '~/welcome';
     els.editorContent.innerHTML = '';
     els.gutter.innerHTML = '';
-    state.epub.book = null;
+    state.doc = null;
   });
 
   els.btnCopy.addEventListener('click', copyCurrentContent);
 
-  els.btnEpubPrev.addEventListener('click', () => loadEpubChapter(state.epub.currentIdx - 1, true));
-  els.btnEpubNext.addEventListener('click', () => loadEpubChapter(state.epub.currentIdx + 1, true));
-  
   els.btnToc.addEventListener('click', () => {
     let html = '';
-    
-    if (state.mode === 'epub' && state.epub.book) {
-      state.epub.book.chapters.forEach((ch, i) => {
-        const active = i === state.epub.currentIdx ? 'selected' : '';
-          html += `<div class="cmd-item ${active}" data-epub-idx="${i}">
-                   <div class="cmd-title">${i + 1}. ${escHtml(ch.title) || 'Chapter ' + (i + 1)}</div>
-                 </div>`;
-      });
-    } else if (state.mode === 'wiki') {
+
+    if (state.mode === 'wiki') {
       let hasHeadings = false;
       state.lines.forEach((line, idx) => {
         const match = line.match(/^(={2,4})\s*(.+?)\s*\1$/);
@@ -891,12 +696,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   els.tocList.addEventListener('click', (e) => {
     const item = e.target.closest('.cmd-item');
     if (!item) return;
-    
-    if (item.dataset.epubIdx !== undefined) {
-      const idx = parseInt(item.dataset.epubIdx, 10);
-      els.modalToc.classList.remove('active');
-      loadEpubChapter(idx, true);
-    } else if (item.dataset.lineIdx !== undefined) {
+
+    if (item.dataset.lineIdx !== undefined) {
       const idx = parseInt(item.dataset.lineIdx, 10);
       els.modalToc.classList.remove('active');
       const lineEl = els.editorContent.children[idx];
@@ -907,19 +708,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   els.btnRandom.addEventListener('click', loadRandomWiki);
-  
-  els.btnUpload.addEventListener('click', () => els.fileInput.click());
-  els.btnUploadFolder.addEventListener('click', () => els.folderInput.click());
-  
-  els.fileInput.addEventListener('change', (e) => {
-    handleFileUpload(e.target.files[0]);
-    e.target.value = '';
-  });
-  
-  els.folderInput.addEventListener('change', (e) => {
-    handleFolderUpload(e.target.files);
-    e.target.value = '';
-  });
 
   els.langToggle.addEventListener('click', async () => {
     const oldLang = state.lang;
@@ -957,15 +745,6 @@ document.addEventListener('DOMContentLoaded', async () => {
       } finally {
         setLoader(false);
       }
-    } else if (state.mode === 'epub' && state.epub.book) {
-      // Switch language and re-render current chapter with new highlighter
-      state.lang = newLang;
-      updateLangToggle();
-      await DB.setSetting('lang', state.lang);
-      els.topicGrid.innerHTML = '';
-      updateTopicLabel();
-      updateShortcutLegend();
-      await loadEpubChapter(state.epub.currentIdx);
     } else {
       // Just switch language for UI
       state.lang = newLang;
@@ -1068,9 +847,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         await DB.deleteAnnotation(state.title, state.currentLineNum);
       }
       els.modalAnnotate.classList.remove('active');
-      const source = state.mode === 'wiki' ? `Wikipedia ${state.lang.toUpperCase()}` : 'Local EPUB';
-      const textContent = state.lines.slice(8).join('\n'); // skip the 8-line header
-      await renderContent(state.title, textContent, source);
+      if (!state.doc) return;
+      const scrollTop = els.scrollArea.scrollTop;
+      await renderContent(state.title, state.doc.text, state.doc.sourceInfo, state.doc.categories, state.doc.thumbnail);
+      els.scrollArea.scrollTop = scrollTop;
     }
   });
 
@@ -1092,7 +872,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       
       els.historyList.onclick = async (e) => {
         const row = e.target.closest('.cmd-item');
-        if (!row || !row.dataset.idx) return;
+        if (!row || row.dataset.idx === undefined) return;
         const entry = history[row.dataset.idx];
         els.modalSettings.classList.remove('active');
         
@@ -1126,13 +906,27 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   els.btnSaveSettings.addEventListener('click', async () => {
-    await DB.setSetting('ghToken', els.settingToken.value.trim());
+    const typedToken = els.settingToken.value.trim();
+    if (typedToken) {
+      savedGhToken = typedToken;
+      await DB.setSetting('ghToken', typedToken);
+      els.settingToken.value = '';
+      els.settingToken.placeholder = '> GitHub PAT saved (type to replace)...';
+    }
     await DB.setSetting('ghGist', els.settingGist.value.trim());
     els.modalSettings.classList.remove('active');
   });
 
+  els.btnClearToken.addEventListener('click', async () => {
+    savedGhToken = '';
+    els.settingToken.value = '';
+    els.settingToken.placeholder = '> GitHub PAT (gist scope)...';
+    await DB.setSetting('ghToken', '');
+    showToast(state.lang === 'zh' ? 'GitHub Token 已清除' : 'GitHub token cleared');
+  });
+
   els.btnSync.addEventListener('click', async () => {
-    const token = els.settingToken.value.trim();
+    const token = els.settingToken.value.trim() || savedGhToken;
     let gistId = els.settingGist.value.trim();
     if (!token) {
       showToast('Please set your GitHub Personal Access Token in settings first.');
@@ -1211,8 +1005,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   let searchTimeout;
+  let searchSeq = 0;
   els.searchInput.addEventListener('input', (e) => {
     clearTimeout(searchTimeout);
+    const seq = ++searchSeq;
     const q = e.target.value.trim();
     selectedSearchIdx = -1;
     if (!q) {
@@ -1241,6 +1037,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         els.searchResults.innerHTML = '<div class="cmd-item"><div class="cmd-title">Searching...</div></div>';
         const searchKey = isUnlockCommand ? '1999' : q;
         const results = await Wikipedia.search(searchKey, state.lang);
+        if (seq !== searchSeq) return; // a newer query already took over
         
         let customCardHtml = '';
         if (isUnlockCommand) {
@@ -1274,7 +1071,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         
         els.searchResults.innerHTML = customCardHtml + resultsHtml;
       } catch (err) {
-        els.searchResults.innerHTML = '<div class="cmd-item"><div class="cmd-title">Search error</div></div>';
+        if (seq === searchSeq) {
+          els.searchResults.innerHTML = '<div class="cmd-item"><div class="cmd-title">Search error</div></div>';
+        }
       }
     }, 500);
   });
@@ -1326,7 +1125,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // ── Global Keyboard Shortcuts (Vim / Geeks) ──
   document.addEventListener('keydown', (e) => {
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') {
+    const tag = e.target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) {
       if (e.key === 'Escape') {
         e.target.blur();
         els.modalSearch.classList.remove('active');
@@ -1340,6 +1140,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     
     // Don't trigger if modifiers are pressed
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+    // While a modal is open only Esc applies; otherwise "r"/"s"/"t" would
+    // navigate underneath the dialog.
+    if (e.key !== 'Escape' && document.querySelector('.modal-wrapper.active')) return;
 
     switch(e.key.toLowerCase()) {
       case 'j':
@@ -1374,7 +1178,6 @@ document.addEventListener('DOMContentLoaded', async () => {
   // ── Mobile Bottom Action Bar ──────────────────────────────
   const mobActions = document.getElementById('mobile-actions');
   const mobHome = document.getElementById('mob-home');
-  const mobPrev = document.getElementById('mob-prev');
   const mobNext = document.getElementById('mob-next');
   const mobToc = document.getElementById('mob-toc');
 
@@ -1384,23 +1187,9 @@ document.addEventListener('DOMContentLoaded', async () => {
       mobActions.classList.add('d-none');
       return;
     }
-    
+
     mobActions.classList.remove('d-none');
-    mobPrev.classList.add('d-none');
-    
-    if (state.mode === 'wiki') {
-      mobNext.textContent = '▸';
-    } else if (state.mode === 'epub' && state.epub.book) {
-      mobPrev.classList.remove('d-none');
-      mobNext.textContent = '▸';
-      
-      mobPrev.style.opacity = state.epub.currentIdx > 0 ? '1' : '0.3';
-      mobPrev.style.pointerEvents = state.epub.currentIdx > 0 ? 'auto' : 'none';
-      mobNext.style.opacity = state.epub.currentIdx < state.epub.book.chapters.length - 1 ? '1' : '0.3';
-      mobNext.style.pointerEvents = state.epub.currentIdx < state.epub.book.chapters.length - 1 ? 'auto' : 'none';
-    } else if (state.mode === 'local') {
-      mobNext.textContent = '▸';
-    }
+    mobNext.textContent = '▸';
   }
 
   // Hook into updateHeaderControls
@@ -1412,18 +1201,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   mobHome.addEventListener('click', () => els.btnHome.click());
   mobNext.addEventListener('click', () => {
-    if (state.mode === 'wiki') {
-      loadRandomWiki();
-    } else if (state.mode === 'epub' && state.epub.book) {
-      loadEpubChapter(state.epub.currentIdx + 1, true);
-    } else if (state.mode === 'local') {
-      els.btnNext.click();
-    }
-  });
-  mobPrev.addEventListener('click', () => {
-    if (state.mode === 'epub' && state.epub.book) {
-      loadEpubChapter(state.epub.currentIdx - 1, true);
-    }
+    if (state.mode === 'wiki') loadRandomWiki();
   });
   mobToc.addEventListener('click', () => els.btnToc.click());
 
@@ -1448,17 +1226,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (Math.abs(dx) < 80 || Math.abs(dy) > Math.abs(dx) * 0.7) return;
     
     if (dx < 0) {
-      // Swipe left → Next
-      if (state.mode === 'wiki') {
-        loadRandomWiki();
-      } else if (state.mode === 'epub' && state.epub.book && state.epub.currentIdx < state.epub.book.chapters.length - 1) {
-        loadEpubChapter(state.epub.currentIdx + 1, true);
-      }
-    } else {
-      // Swipe right → Previous (epub) or Home
-      if (state.mode === 'epub' && state.epub.book && state.epub.currentIdx > 0) {
-        loadEpubChapter(state.epub.currentIdx - 1, true);
-      }
+      // Swipe left → Next random article
+      if (state.mode === 'wiki') loadRandomWiki();
     }
   }, { passive: true });
 

@@ -1,6 +1,6 @@
 /**
  * FIREADER — IndexedDB Storage Layer
- * Stores: books, reading history, settings
+ * Stores: reading history, settings, annotations
  */
 const DB = (() => {
   const DB_NAME = 'fireader_db';
@@ -14,11 +14,6 @@ const DB = (() => {
 
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
-
-        if (!db.objectStoreNames.contains('books')) {
-          const books = db.createObjectStore('books', { keyPath: 'id', autoIncrement: true });
-          books.createIndex('title', 'title', { unique: false });
-        }
 
         if (!db.objectStoreNames.contains('history')) {
           const history = db.createObjectStore('history', { keyPath: 'id', autoIncrement: true });
@@ -45,14 +40,17 @@ const DB = (() => {
     return new Promise((resolve, reject) => {
       const transaction = db.transaction(storeName, mode);
       const store = transaction.objectStore(storeName);
+      let result;
       const req = fn(store);
-      if (req && req.onsuccess !== undefined) {
-        req.onsuccess = (e) => resolve(e.target.result);
-        req.onerror = (e) => reject(e.target.error);
-      } else {
-        transaction.oncomplete = () => resolve();
-        transaction.onerror = (e) => reject(e.target.error);
+      // Resolve only once the whole transaction committed, not on the request's
+      // success event: quota/abort failures must reach the caller.
+      if (req && 'onsuccess' in req) {
+        req.onsuccess = (e) => { result = e.target.result; };
       }
+      transaction.oncomplete = () => resolve(result);
+      transaction.onabort = transaction.onerror = () => {
+        reject(transaction.error || new Error('Transaction aborted'));
+      };
     });
   }
 
@@ -66,31 +64,6 @@ const DB = (() => {
       req.onerror = (e) => reject(e.target.error);
     });
   }
-
-  // ── Books ─────────────────────────────────────────────────
-  async function getByTitle(title) {
-    const db = await open();
-    return new Promise((resolve, reject) => {
-      const transaction = db.transaction('books', 'readonly');
-      const store = transaction.objectStore('books');
-      const index = store.index('title');
-      const req = index.get(IDBKeyRange.only(title));
-      req.onsuccess = (e) => resolve(e.target.result || null);
-      req.onerror = (e) => reject(e.target.error);
-    });
-  }
-
-  async function saveBook(book) {
-    const existing = await getByTitle(book.title);
-    if (existing) {
-      // Update in place, keep the same id
-      return tx('books', 'readwrite', (s) => s.put({ ...book, id: existing.id }));
-    }
-    return tx('books', 'readwrite', (s) => s.add(book));
-  }
-  const getBooks = () => getAll('books');
-  const deleteBook = (id) => tx('books', 'readwrite', (s) => s.delete(id));
-  const updateBook = (book) => tx('books', 'readwrite', (s) => s.put(book));
 
   // ── History ───────────────────────────────────────────────
   const HISTORY_MAX = 1000;
@@ -182,5 +155,5 @@ const DB = (() => {
     });
   }
 
-  return { saveBook, getBooks, deleteBook, updateBook, addHistory, getHistory, getSetting, setSetting, saveAnnotation, deleteAnnotation, getAnnotations, getAllAnnotationsDump };
+  return { addHistory, getHistory, getSetting, setSetting, saveAnnotation, deleteAnnotation, getAnnotations, getAllAnnotationsDump };
 })();

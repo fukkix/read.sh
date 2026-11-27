@@ -400,9 +400,6 @@ footer {
 .cmd-title { font-weight: 500; color: var(--text-primary); margin-bottom: 4px; }
 .cmd-desc { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* Hide file input */
-#file-input, #folder-input { display: none; }
-
 .modal-wrapper.active {
   display: flex;
 }

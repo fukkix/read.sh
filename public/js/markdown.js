@@ -6,67 +6,6 @@
 const MarkdownParser = (() => {
 
   /**
-   * Parse a single .md file into a chapter-like object.
-   */
-  function parseFile(text, filename) {
-    const title = extractTitle(text) || filename.replace(/\.md$/i, '');
-    const content = cleanMarkdown(text);
-    return { title, content };
-  }
-
-  /**
-   * Parse multiple .md files into a book-like structure.
-   * Sorts by filename for predictable ordering.
-   */
-  function parseFiles(files) {
-    const sorted = Array.from(files).sort((a, b) => a.name.localeCompare(b.name));
-    const chapters = [];
-    let bookTitle = '';
-
-    for (const file of sorted) {
-      // skip hidden files and non-md
-      if (file.name.startsWith('.') || !file.name.endsWith('.md')) continue;
-      chapters.push({ file, title: file.name.replace(/\.md$/i, ''), content: null });
-    }
-
-    if (chapters.length === 0) return null;
-
-    // Use parent folder name as book title if available via webkitRelativePath
-    if (sorted[0]?.webkitRelativePath) {
-      const parts = sorted[0].webkitRelativePath.split('/');
-      if (parts.length > 1) bookTitle = parts[0];
-    }
-
-    if (!bookTitle) {
-      bookTitle = chapters.length === 1
-        ? chapters[0].title
-        : 'Markdown Collection';
-    }
-
-    return { title: bookTitle, author: '', chapters };
-  }
-
-  /**
-   * Read file content as text.
-   */
-  function readFileText(file) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error('Failed to read file'));
-      reader.readAsText(file);
-    });
-  }
-
-  /**
-   * Extract the first heading as title.
-   */
-  function extractTitle(text) {
-    const match = text.match(/^#{1,3}\s+(.+)$/m);
-    return match ? match[1].trim() : '';
-  }
-
-  /**
    * Strip Markdown syntax while keeping readable structure.
    */
   function cleanMarkdown(text, preserveWikiLinks = false, preserveImages = false) {
@@ -137,5 +76,5 @@ const MarkdownParser = (() => {
     return out.trim();
   }
 
-  return { parseFile, parseFiles, readFileText, cleanMarkdown };
+  return { cleanMarkdown };
 })();

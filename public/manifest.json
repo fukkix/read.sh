@@ -2,10 +2,10 @@
   "name": "READ.SH",
   "short_name": "READ.SH",
   "description": "像读代码一样探索知识 — Geek 风格百科阅读器",
+  "lang": "zh-CN",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "portrait-primary",
   "background_color": "#0d1117",
   "theme_color": "#0d1117",
   "icons": [
