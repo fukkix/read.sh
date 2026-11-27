@@ -32,3 +32,8 @@ temp_*.json
 
 # Wrangler local state
 .wrangler/
+
+# OpenCode project config / local state (may contain plaintext API keys)
+opencode.json
+opencode.jsonc
+.opencode/
